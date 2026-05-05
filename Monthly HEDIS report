@@ -1,0 +1,390 @@
+-- ============================================================================
+-- NorthStar Health Plan — HEDIS Supplemental Data Submission
+-- Source: Vitalis Care clinical platform → MERIDIAN-HIE
+-- See README.md for full design notes, glossary, and run cadence.
+--
+-- Measures: CBP, HBD, FUM (TCM 7-day), MRP (30-day)
+-- ============================================================================
+
+with
+
+-- Driver: prior-month admissible NorthStar members.
+-- The 1-month population window is intentional and asymmetric to the
+-- clinical windows below (see README §"Date window design").
+member_details as (
+    select
+        mm.sh_uid,
+        mm.member_id            as payer_member_id,
+        mm.first_name,
+        mm.last_name,
+        mm.date_of_birth,
+        mm.gender,
+        mm.address_line_1,
+        mm.address_line_2,
+        mm.city,
+        mm.state,
+        mm.zip_code,
+        mm.year_month,
+        mm.client_id,
+        mm.engaged_end_of_month
+    from operational.master_member mm
+    where mm.client_id = 'NORTHSTAR_HP'
+      and mm.admissible_flag = true
+      and left(mm.year_month, 7) = substring(dateadd(month, -1, current_date), 1, 7)
+),
+
+-- ============================================================================
+-- CBP — Controlling High Blood Pressure
+-- BP evidence comes from two sources (lab feed + documented assessments)
+-- because either qualifies under HEDIS supplemental rules.
+-- ============================================================================
+
+-- Source 1: structured lab feed
+labs_bp_base as (
+    select
+        l.sh_uid,
+        l.lab_date,
+        l.systolic_value,
+        l.diastolic_value,
+        l.source_system,
+        l.encounter_id,
+        l.recorded_by_npi,
+        l.recorded_by_name
+    from clinical.lab_results l
+    where l.lab_type in ('BP', 'BLOOD_PRESSURE')
+      and l.systolic_value is not null
+      and l.diastolic_value is not null
+      and l.lab_date >= date_trunc('year', current_date - interval '1 year')
+      and l.lab_date <  date_trunc('month', current_date)
+),
+
+-- Source 2: BP values captured in Vitalis Care assessments by care managers
+labs_documented_bp as (
+    select
+        a.sh_uid,
+        a.assessment_date           as lab_date,
+        a.bp_systolic               as systolic_value,
+        a.bp_diastolic              as diastolic_value,
+        'vitalis_assessment'        as source_system,
+        a.assessment_id             as encounter_id,
+        a.completed_by_npi          as recorded_by_npi,
+        a.completed_by_name         as recorded_by_name
+    from clinical.vitalis_assessments a
+    where a.bp_systolic is not null
+      and a.bp_diastolic is not null
+      and a.assessment_date >= date_trunc('year', current_date - interval '1 year')
+      and a.assessment_date <  date_trunc('month', current_date)
+),
+
+bp_unioned as (
+    select * from labs_bp_base
+    union all
+    select * from labs_documented_bp
+),
+
+-- One row per member: most recent BP reading. The row_number() + rn=1 pattern
+-- is used throughout this model to dedupe to "latest per member."
+strive_latest_bp_results as (
+    select
+        sh_uid,
+        lab_date,
+        systolic_value,
+        diastolic_value,
+        source_system,
+        encounter_id,
+        recorded_by_npi,
+        recorded_by_name
+    from (
+        select
+            *,
+            row_number() over (
+                partition by sh_uid
+                order by lab_date desc, encounter_id desc
+            ) as rn
+        from bp_unioned
+    )
+    where rn = 1
+),
+
+-- ============================================================================
+-- HBD — Hemoglobin A1c Control
+-- Same two-source pattern as CBP.
+-- ============================================================================
+
+labs_a1c_base as (
+    select
+        l.sh_uid,
+        l.lab_date,
+        l.numeric_value             as a1c_value,
+        l.source_system,
+        l.encounter_id,
+        l.recorded_by_npi,
+        l.recorded_by_name
+    from clinical.lab_results l
+    where l.lab_type in ('A1C', 'HBA1C', 'HEMOGLOBIN_A1C')
+      and l.numeric_value is not null
+      and l.lab_date >= date_trunc('year', current_date - interval '1 year')
+      and l.lab_date <  date_trunc('month', current_date)
+),
+
+labs_documented_a1c as (
+    select
+        a.sh_uid,
+        a.assessment_date           as lab_date,
+        a.a1c_value                 as a1c_value,
+        'vitalis_assessment'        as source_system,
+        a.assessment_id             as encounter_id,
+        a.completed_by_npi          as recorded_by_npi,
+        a.completed_by_name         as recorded_by_name
+    from clinical.vitalis_assessments a
+    where a.a1c_value is not null
+      and a.assessment_date >= date_trunc('year', current_date - interval '1 year')
+      and a.assessment_date <  date_trunc('month', current_date)
+),
+
+a1c_unioned as (
+    select * from labs_a1c_base
+    union all
+    select * from labs_documented_a1c
+),
+
+strive_latest_a1c_results as (
+    select
+        sh_uid,
+        lab_date,
+        a1c_value,
+        source_system,
+        encounter_id,
+        recorded_by_npi,
+        recorded_by_name
+    from (
+        select
+            *,
+            row_number() over (
+                partition by sh_uid
+                order by lab_date desc, encounter_id desc
+            ) as rn
+        from a1c_unioned
+    )
+    where rn = 1
+),
+
+-- ============================================================================
+-- FUM — Follow-Up After ED Visit (Transitional Care Management, 7-day)
+-- ED discharge → follow-up touch within 7 days = qualifying event.
+-- ============================================================================
+
+ed_discharges as (
+    select
+        e.sh_uid,
+        e.encounter_id              as ed_encounter_id,
+        e.discharge_date            as ed_discharge_date,
+        e.facility_name,
+        e.facility_npi
+    from clinical.encounters e
+    where e.encounter_type = 'EMERGENCY_DEPARTMENT'
+      and e.discharge_disposition = 'HOME'
+      and e.discharge_date >= date_trunc('year', current_date - interval '1 year')
+      and e.discharge_date <  date_trunc('month', current_date)
+),
+
+-- Earliest qualifying follow-up per ED encounter (qualify = inline window filter).
+tcm_cases as (
+    select
+        ed.sh_uid,
+        ed.ed_encounter_id,
+        ed.ed_discharge_date,
+        ed.facility_name,
+        ed.facility_npi,
+        f.followup_date,
+        f.followup_type,
+        f.completed_by_npi,
+        f.completed_by_name,
+        datediff(day, ed.ed_discharge_date, f.followup_date) as days_to_followup
+    from ed_discharges ed
+    inner join clinical.followup_touches f
+        on ed.sh_uid = f.sh_uid
+       and f.followup_date >  ed.ed_discharge_date
+       and f.followup_date <= ed.ed_discharge_date + interval '7 days'
+    qualify row_number() over (
+        partition by ed.ed_encounter_id
+        order by f.followup_date asc
+    ) = 1
+),
+
+-- ============================================================================
+-- MRP — Medication Reconciliation Post-Discharge (30-day)
+-- Inpatient discharge → med-rec assessment within 30 days = qualifying event.
+-- ============================================================================
+
+med_rec_inpatient_discharges as (
+    select
+        e.sh_uid,
+        e.encounter_id              as inpatient_encounter_id,
+        e.discharge_date,
+        e.facility_name,
+        e.facility_npi
+    from clinical.encounters e
+    where e.encounter_type = 'INPATIENT'
+      and e.discharge_disposition in ('HOME', 'HOME_WITH_HOMECARE', 'SNF')
+      and e.discharge_date >= date_trunc('year', current_date - interval '1 year')
+      and e.discharge_date <  date_trunc('month', current_date)
+),
+
+-- coalesce on completed_date vs assessment_date handles assessments that were
+-- started but not yet marked complete at the time of an earlier extract.
+med_rec_joined as (
+    select
+        d.sh_uid,
+        d.inpatient_encounter_id,
+        d.discharge_date,
+        d.facility_name,
+        d.facility_npi,
+        coalesce(samd.assessment_completed_date, samd.assessment_date) as med_rec_date,
+        samd.assessment_id              as med_rec_assessment_id,
+        samd.completed_by_npi,
+        samd.completed_by_name
+    from med_rec_inpatient_discharges d
+    inner join clinical.vitalis_assessments samd
+        on d.sh_uid = samd.sh_uid
+       and samd.assessment_type = 'MEDICATION_RECONCILIATION'
+       and coalesce(samd.assessment_completed_date, samd.assessment_date) >  d.discharge_date
+       and coalesce(samd.assessment_completed_date, samd.assessment_date) <= d.discharge_date + interval '30 days'
+    qualify row_number() over (
+        partition by d.inpatient_encounter_id
+        order by coalesce(samd.assessment_completed_date, samd.assessment_date) asc
+    ) = 1
+),
+
+-- ============================================================================
+-- FINAL — stack all four measures into one submission shape via UNION ALL.
+-- Each measure becomes a row group keyed by measure_name + measure_type.
+-- BP is split into systolic and diastolic rows per partner spec.
+-- ============================================================================
+northstar_vitalis_combined_labs as (
+
+    -- BP systolic
+    select
+        md.sh_uid,
+        md.payer_member_id,
+        md.first_name,
+        md.last_name,
+        md.date_of_birth,
+        md.gender,
+        'CBP'                       as measure_name,
+        'bp_sys'                    as measure_type,
+        bp.lab_date                 as measure_date,
+        bp.systolic_value::varchar  as measure_value,
+        'mmHg'                      as measure_unit,
+        bp.recorded_by_npi          as provider_npi,
+        bp.recorded_by_name         as provider_name,
+        bp.source_system,
+        bp.encounter_id,
+        '2.16.840.1.113883.3.NORTHSTAR.VITALIS' as source_oid
+    from member_details md
+    left join strive_latest_bp_results bp
+        on md.sh_uid = bp.sh_uid
+    where bp.sh_uid is not null
+
+    union all
+
+    -- BP diastolic
+    select
+        md.sh_uid,
+        md.payer_member_id,
+        md.first_name,
+        md.last_name,
+        md.date_of_birth,
+        md.gender,
+        'CBP'                       as measure_name,
+        'bp_dias'                   as measure_type,
+        bp.lab_date                 as measure_date,
+        bp.diastolic_value::varchar as measure_value,
+        'mmHg'                      as measure_unit,
+        bp.recorded_by_npi          as provider_npi,
+        bp.recorded_by_name         as provider_name,
+        bp.source_system,
+        bp.encounter_id,
+        '2.16.840.1.113883.3.NORTHSTAR.VITALIS' as source_oid
+    from member_details md
+    left join strive_latest_bp_results bp
+        on md.sh_uid = bp.sh_uid
+    where bp.sh_uid is not null
+
+    union all
+
+    -- A1c
+    select
+        md.sh_uid,
+        md.payer_member_id,
+        md.first_name,
+        md.last_name,
+        md.date_of_birth,
+        md.gender,
+        'HBD'                       as measure_name,
+        'a1c'                       as measure_type,
+        a1c.lab_date                as measure_date,
+        a1c.a1c_value::varchar      as measure_value,
+        '%'                         as measure_unit,
+        a1c.recorded_by_npi         as provider_npi,
+        a1c.recorded_by_name        as provider_name,
+        a1c.source_system,
+        a1c.encounter_id,
+        '2.16.840.1.113883.3.NORTHSTAR.VITALIS' as source_oid
+    from member_details md
+    left join strive_latest_a1c_results a1c
+        on md.sh_uid = a1c.sh_uid
+    where a1c.sh_uid is not null
+
+    union all
+
+    -- FUM (TCM 7-day)
+    select
+        md.sh_uid,
+        md.payer_member_id,
+        md.first_name,
+        md.last_name,
+        md.date_of_birth,
+        md.gender,
+        'FUM'                       as measure_name,
+        'tcm_7day'                  as measure_type,
+        tcm.followup_date           as measure_date,
+        tcm.followup_type           as measure_value,
+        null                        as measure_unit,
+        tcm.completed_by_npi        as provider_npi,
+        tcm.completed_by_name       as provider_name,
+        'vitalis_tcm'               as source_system,
+        tcm.ed_encounter_id         as encounter_id,
+        '2.16.840.1.113883.3.NORTHSTAR.VITALIS' as source_oid
+    from member_details md
+    inner join tcm_cases tcm
+        on md.sh_uid = tcm.sh_uid
+
+    union all
+
+    -- MRP (30-day)
+    select
+        md.sh_uid,
+        md.payer_member_id,
+        md.first_name,
+        md.last_name,
+        md.date_of_birth,
+        md.gender,
+        'MRP'                       as measure_name,
+        'med_rec_30day'             as measure_type,
+        mr.med_rec_date             as measure_date,
+        'completed'                 as measure_value,
+        null                        as measure_unit,
+        mr.completed_by_npi         as provider_npi,
+        mr.completed_by_name        as provider_name,
+        'vitalis_assessment'        as source_system,
+        mr.med_rec_assessment_id    as encounter_id,
+        '2.16.840.1.113883.3.NORTHSTAR.VITALIS' as source_oid
+    from member_details md
+    inner join med_rec_joined mr
+        on md.sh_uid = mr.sh_uid
+)
+
+select *
+from northstar_vitalis_combined_labs
+order by measure_name, sh_uid, measure_date;
